@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>ChatGPT Agent Command Center</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0e17;color:#c8d0e0;font-family:'Courier New',monospace;overflow:hidden}
+canvas{display:block;touch-action:none}
+#ui{position:fixed;top:0;left:0;right:0;bottom:0;pointer-events:none}
+#tabs{position:fixed;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:6px;z-index:10;pointer-events:auto}
+.tab{background:#141b2a;border:1px solid #2a3a5c;color:#6a8abc;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px;font-family:inherit;transition:all .2s;user-select:none}
+.tab:hover{background:#1e2a44;border-color:#4a7acc}
+.tab.active{background:#1a2d52;border-color:#4a9eff;color:#4a9eff;box-shadow:0 0 12px #4a9eff33}
+#hud{position:fixed;top:50px;right:10px;background:#141b2a88;border:1px solid #2a3a5c;border-radius:8px;padding:10px;font-size:11px;z-index:10;pointer-events:auto;min-width:180px}
+#hud h3{color:#4a9eff;margin-bottom:6px;font-size:12px}
+.hud-row{display:flex;justify-content:space-between;padding:2px 0;color:#8892a4}
+.hud-val{color:#4a9eff;font-weight:bold}
+#log{position:fixed;bottom:10px;left:10px;right:10px;height:60px;overflow-y:auto;background:#141b2a88;border:1px solid #2a3a5c;border-radius:8px;padding:6px;font-size:10px;z-index:10}
+.log-entry{padding:1px 0;border-bottom:1px solid #1a2238;color:#6a8abc}
+.log-entry.warn{color:#e67e22}
+.log-entry.ok{color:#2ecc71}
+#prompt-area{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);display:flex;gap:8px;z-index:10;pointer-events:auto}
+#prompt-input{background:#141b2a;border:1px solid #2a3a5c;color:#c8d0e0;padding:8px 14px;border-radius:8px;font-family:inherit;font-size:13px;width:300px;outline:none}
+#prompt-input:focus{border-color:#4a9eff}
+#send-btn{background:#4a9eff;border:none;color:#fff;padding:8px 20px;border-radius:8px;cursor:pointer;font-family:inherit;font-size:13px;font-weight:bold}
+#send-btn:hover{background:#3a8eef}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+<div id="tabs">
+<button class="tab active" data-mode="0">AGENT BRAIN</button>
+<button class="tab" data-mode="1">EXECUTION PIPELINE</button>
+<button class="tab" data-mode="2">TOOL SELECTOR</button>
+<button class="tab" data-mode="3">RESULTS</button>
+</div>
+<div id="hud"></div>
+<div id="log"></div>
+<div id="prompt-area">
+<input id="prompt-input" placeholder="Give agent a task (e.g. 'Search GitHub trending...')" />
+<button id="send-btn">DEPLOY</button>
+</div>
+</div>
+<script>
+const C=document.getElementById('c'),X=C.getContext('2d');
+let W,H;function resize(){W=C.width=innerWidth;H=C.height=innerHeight}
+resize();addEventListener('resize',resize);
+
+// Seeded PRNG
+const SEED=166;let _s=SEED;
+function rng(){_s=(_s*1664525+1013904223)&0x7FFFFFFF;return _s/0x7FFFFFFF}
+function rngInt(a,b){return a+Math.floor(rng()*(b-a+1))}
+function rngPick(a){return a[rngInt(0,a.length-1)]}
+function resetRng(){_s=SEED}
+
+// Mode state
+let mode=0;let particles=[];let tasks=[];let taskParticles=[];let time=0;let selectedTool=null;
+let taskQueue=[];let activeTasks=[];let results=[];let logEntries=[];
+const TOOLS=[
+  {name:'Visual Browser',icon:'🌐',color:'#4a9eff',speed:0.7,acc:0.8,cost:2,rel:0.9,access:1,safe:0.8},
+  {name:'Text Browser',icon:'📄',color:'#2ecc71',speed:0.9,acc:0.6,cost:1,rel:0.7,access:0.9,safe:0.9},
+  {name:'Terminal',icon:'⌨️',color:'#e67e22',speed:0.8,acc:0.9,cost:3,rel:0.8,access:1,safe:0.7},
+  {name:'API Calls',icon:'🔌',color:'#9b59b6',speed:0.9,acc:0.85,cost:2.5,rel:0.85,access:0.95,safe:0.75},
+  {name:'Connectors',icon:'🔗',color:'#1abc9c',speed:0.6,acc:0.7,cost:2,rel:0.65,access:0.8,safe:0.85},
+  {name:'File I/O',icon:'📁',color:'#e74c3c',speed:0.85,acc:0.95,cost:1.5,rel:0.9,access:1,safe:0.9}
+];
+const STAGES=['INPUT','PLAN','EXECUTE','VERIFY','DELIVER'];
+const STAGE_COLORS=['#4a9eff','#9b59b6','#e67e22','#2ecc71','#e74c3c'];
+const MOCK_TASKS=[
+  'Search GitHub trending repos','Deploy to staging env','Query PostgreSQL for metrics',
+  'Scrape Hacker News front page','Run security audit on dependencies',
+  'Generate test coverage report','Fetch API docs and summarize',
+  'Compare two commit diffs','Analyze JSON response schema','Optimize SQL query',
+  'Send Slack notification','Parse PDF report for key metrics','Check system disk usage'
+];
+const LOG_MSGS=[
+  {m:'Agent brain activated — scanning tools...',t:'ok'},
+  {m:'Task received, planning execution...',t:'ok'},
+  {m:'Routing to Visual Browser for data gathering',t:''},
+  {m:'Terminal executing: npm test -- --coverage',t:'warn'},
+  {m:'API call successful — 200 OK',t:'ok'},
+  {m:'Connector synced with external service',t:''},
+  {m:'File written: output/report.json (2.4KB)',t:'ok'},
+  {m:'Text Browser parsing response body...',t:''},
+  {m:'Verification passed — confidence 94%',t:'ok'},
+  {m:'Deployed successfully to production',t:'ok'},
+  {m:'Rate limit approaching — throttling',t:'warn'},
+  {m:'Fallback: retrying API call with exponential backoff',t:'warn'}
+];
+
+function addLog(m,t=''){logEntries.unshift({m,t});if(logEntries.length>50)logEntries.pop();renderLog()}
+function renderLog(){const el=document.getElementById('log');el.innerHTML=logEntries.slice(0,8).map(e=>`<div class="log-entry ${e.t}">${e.m}</div>`).join('')}
+
+// Task particle system
+function spawnTaskParticle(tool){
+  const cx=W/2,cy=H/2;
+  taskParticles.push({
+    x:cx,y:cy,targetX:tool.xPos,targetY:tool.yPos,
+    speed:3,rng:0,trail:[],alive:true,color:tool.color,
+    label:tool.name,size:6
+  });
+  addLog(`Particle → ${tool.name}`);
+}
+function spawnResultParticle(stage){
+  const cx=W/2,cy=H/2;
+  const sx=cx-150+stage*75,sy=cy+100;
+  taskParticles.push({
+    x:sx,y:sy+50,targetX:sx,targetY:sy,
+    speed:2,rng:0,trail:[],alive:true,color:STAGE_COLORS[stage],
+    label:STAGES[stage],size:5,mode:'result'
+  });
+}
+
+function initNodes(){
+  TOOLS.forEach((t,i)=>{
+    const angle=-Math.PI/2+(i-2.5)*0.4;
+    t.xPos=W/2+Math.cos(angle)*180;
+    t.yPos=H/2+Math.sin(angle)*180;
+    t.pulsePhase=rng()*Math.PI*2;
+  });
+  if(!results.length){
+    for(let i=0;i<12;i++){
+      results.push({
+        task:rngPick(MOCK_TASKS),
+        tool:TOOLS[rngInt(0,5)].name,
+        confidence:Math.floor(rng()*30+70),
+        cost:+(rng()*5+0.5).toFixed(2),
+        latency:rngInt(50,2000),
+        success:Math.random()>0.15,
+        time:Date.now()-rngInt(0,3600000)
+      });
+    }
+  }
+}
+setTimeout(initNodes,100);
+
+// Draw helpers
+function drawGrid(){
+  X.strokeStyle='#1a2238';X.lineWidth=0.5;
+  const gs=40;
+  for(let x=0;x<W;x+=gs){X.beginPath();X.moveTo(x,0);X.lineTo(x,H);X.stroke()}
+  for(let y=0;y<H;y+=gs){X.beginPath();X.moveTo(0,y);W>0;X.lineTo(W,y);X.stroke()}
+}
+
+function drawGlowCircle(cx,cy,r,color,alpha=0.3){
+  const g=X.createRadialGradient(cx,cy,0,cx,cy,r);
+  g.addColorStop(0,color+Math.floor(alpha*255).toString(16).padStart(2,'0'));
+  g.addColorStop(1,'transparent');
+  X.fillStyle=g;X.beginPath();X.arc(cx,cy,r,0,Math.PI*2);X.fill();
+}
+
+// Mode 0: Agent Brain
+function drawBrain(){
+  const cx=W/2,cy=H/2;
+  // Central orb
+  const pulse=1+0.05*Math.sin(time*0.05);
+  drawGlowCircle(cx,cy,80*pulse,'#4a9eff',0.15);
+  X.fillStyle='#4a9eff';X.font='bold 14px monospace';X.textAlign='center';
+  X.fillText('AGENT BRAIN',cx,cy-5);
+  X.font='10px monospace';X.fillStyle='#6a8abc';
+  X.fillText(`${taskParticles.filter(p=>p.alive).length} routing`,cx,cy+10);
+  // Tool nodes
+  TOOLS.forEach((t,i)=>{
+    const px=t.xPos,py=t.yPos;
+    const pulse2=1+0.08*Math.sin(time*0.04+t.pulsePhase);
+    const r=28*pulse2;
+    // Connection line
+    X.strokeStyle='#2a3a5c';X.lineWidth=1;X.setLineDash([4,4]);
+    X.beginPath();X.moveTo(cx,cy);X.lineTo(px,py);X.stroke();X.setLineDash([]);
+    // Node glow
+    drawGlowCircle(px,py,r+10,t.color,0.08);
+    // Node circle
+    X.fillStyle=t.color+'22';X.strokeStyle=t.color;X.lineWidth=2;
+    X.beginPath();X.arc(px,py,r,0,Math.PI*2);X.fill();X.stroke();
+    // Icon
+    X.font='18px serif';X.textAlign='center';X.fillText(t.icon,px,py+6);
+    // Name
+    X.font='9px monospace';X.fillStyle='#8892a4';
+    X.fillText(t.name,px,py+r+14);
+  });
+  // Task particles
+  taskParticles.filter(p=>p.alive).forEach(p=>{
+    const dx=p.targetX-p.x,dy=p.targetY-p.y;
+    const dist=Math.sqrt(dx*dx+dy*dy);
+    if(dist<5){p.alive=false;return}
+    p.x+=dx/dist*p.speed;p.y+=dy/dist*p.speed;
+    p.trail.push({x:p.x,y:p.y,a:1});
+    if(p.trail.length>20)p.trail.shift();
+    p.trail.forEach(t=>t.a-=0.05);
+    p.trail.forEach(t=>{if(t.a>0){X.fillStyle=p.color+Math.floor(t.a*80).toString(16).padStart(2,'0');X.fillRect(t.x-1,t.y-1,3,3)}});
+    X.fillStyle=p.color;X.beginPath();X.arc(p.x,p.y,p.size,0,Math.PI*2);X.fill();
+    X.fillStyle='#fff';X.beginPath();X.arc(p.x,p.y,2,0,Math.PI*2);X.fill();
+  });
+  // Task queue display
+  if(taskQueue.length){
+    X.fillStyle='#2a3a5c';X.font='10px monospace';X.textAlign='left';
+    X.fillText(`QUEUE (${taskQueue.length}):`,30,H-100);
+    taskQueue.slice(0,3).forEach((t,i)=>{
+      X.fillStyle='#6a8abc';X.fillText(`▸ ${t}`,30,-70+i*15);
+    });
+  }
+}
+
+// Mode 1: Execution Pipeline
+function drawPipeline(){
+  const cx=W/2,cy=H/2;
+  const bw=Math.min(120,W/8);
+  const gap=bw+30;
+  const startX=cx-(STAGES.length*gap)/2+gap/2;
+  // Background pipeline bar
+  X.fillStyle='#0e1525';
+  X.fillRect(startX-40,cy-60,STAGES.length*gap+80,120);
+  X.strokeStyle='#1a2238';X.lineWidth=1;X.strokeRect(startX-40,cy-60,STAGES.length*gap+80,120);
+  // Stage blocks
+  STAGES.forEach((s,i)=>{
+    const sx=startX+i*gap;
+    const isActive=i===((time/60|0)%STAGES.length);
+    const glow=isActive?0.2:0.05;
+    drawGlowCircle(sx,cy,50,STAGE_COLORS[i],glow);
+    // Block
+    X.fillStyle=isActive?STAGE_COLORS[i]+'44':'#141b2a';
+    X.strokeStyle=isActive?STAGE_COLORS[i]:'#2a3a5c';
+    X.lineWidth=isActive?2:1;
+    X.beginPath();X.arc(sx,cy,35,0,Math.PI*2);X.fill();X.stroke();
+    // Arrow
+    if(i<STAGES.length-1){
+      X.strokeStyle='#2a3a5c';X.lineWidth=2;
+      X.beginPath();X.moveTo(sx+38,cy);X.lineTo(sx+gap-5,cy);X.stroke();
+      // Arrow head
+      if(isActive){
+        const ax=sx+gap-15+Math.sin(time*0.1)*5;
+        X.fillStyle=STAGE_COLORS[i];
+        X.beginPath();X.moveTo(ax,cy-4);X.lineTo(ax+8,cy);X.lineTo(ax,cy+4);X.fill();
+      }
+    }
+    // Icon + label
+    const icons=['📥','🧠','⚡','✅','📤'];
+    X.font='16px serif';X.textAlign='center';X.fillText(icons[i],sx,cy-8);
+    X.font='9px monospace';X.fillStyle=isActive?'#fff':'#6a8abc';
+    X.fillText(s,sx,cy+20);
+    if(isActive){
+      X.fillStyle='#2ecc71';X.font='8px monospace';
+      X.fillText('ACTIVE',sx,cy+32);
+    }
+  });
+  // Animated task tokens
+  for(let i=0;i<3;i++){
+    const prog=((time*0.3+i*0.33)%1);
+    const tx=startX-prog*40+prog*STAGES.length*gap;
+    X.fillStyle=`hsla(${180+prog*180},80%,60%,0.6)`;
+    X.beginPath();X.arc(tx,cy,4,0,Math.PI*2);X.fill();
+  }
+  // Info card
+  X.fillStyle='#2a3a5c';X.font='10px monospace';X.textAlign='right';
+  X.fillText(`Stage: ${STAGES[(((time/60)|0)%STAGES.length)]} | Cycle: ${((time/60)|0)}`,W-30,H-30);
+}
+
+// Mode 2: Tool Selector Radar
+function drawRadar(){
+  const cx=W/2-80,cy=H/2;
+  const maxR=Math.min(250,H/2-120,W/2-300);
+  const dims=TOOLS.map(t=>({name:'Speed',val:t.speed},{name:'Accuracy',val:t.acc},{name:'CostEff',val:1-t.cost/5},{name:'Reliable',val:t.rel},{name:'Access',val:t.access},{name:'Safety',val:t.safe}));
+  const n=dims.length;
+  const angleStep=Math.PI*2/n;
+  // Radar rings
+  for(let ring=1;ring<=4;ring++){
+    const r=maxR*ring/4;
+    X.strokeStyle='#1a2238';X.lineWidth=1;
+    X.beginPath();
+    for(let i=0;i<=n;i++){
+      const a=-Math.PI/2+i*angleStep;
+      const x=cx+Math.cos(a)*r,y=cy+Math.sin(a)*r;
+      i===0?X.moveTo(x,y):X.lineTo(x,y);
+    }
+    X.stroke();
+  }
+  // Axis lines + labels
+  for(let i=0;i<n;i++){
+    const a=-Math.PI/2+i*angleStep;
+    X.strokeStyle='#2a3a5c44';X.lineWidth=1;
+    X.beginPath();X.moveTo(cx,cy);X.lineTo(cx+Math.cos(a)*maxR,cy+Math.sin(a)*maxR);X.stroke();
+    // Label
+    X.fillStyle='#6a8abc';X.font='9px monospace';X.textAlign='center';
+    const lx=cx+Math.cos(a)*(maxR+15),ly=cy+Math.sin(a)*(maxR+15);
+    X.fillText(dims[i].name,lx,ly);
+  }
+  // Tool polygons
+  TOOLS.forEach((tool,ti)=>{
+    const alpha=selectedTool===ti?0.3:0.08;
+    X.fillStyle=tool.color+Math.floor(alpha*255).toString(16).padStart(2,'0');
+    X.strokeStyle=tool.color+(selectedTool===ti?'aa':'44');X.lineWidth=selectedTool===ti?2:1;
+    X.beginPath();
+    for(let i=0;i<=n;i++){
+      const idx=i%n;
+      const a=-Math.PI/2+idx*angleStep;
+      const v=dims[idx].val;
+      const r=maxR*(v/1.2);
+      const x=cx+Math.cos(a)*r,y=cy+Math.sin(a)*r;
+      i===0?X.moveTo(x,y):X.lineTo(x,y);
+    }
+    X.fill();X.stroke();
+  });
+  // Tool info panel
+  X.fillStyle='#141b2a';X.strokeStyle='#2a3a5c';X.lineWidth=1;
+  const px=W-230,py=50,pw=200,ph=280;
+  X.fillRect(px,py,pw,ph);X.strokeRect(px,py,pw,ph);
+  X.fillStyle='#4a9eff';X.font='bold 12px monospace';X.textAlign='left';
+  X.fillText('TOOL COMPARISON',px+10,py+20);
+  TOOLS.forEach((t,i)=>{
+    const py2=py+40+i*32;
+    X.fillStyle=t.color;X.font='11px monospace';
+    X.fillText(`${t.icon} ${t.name}`,px+10,py2);
+    X.fillStyle='#2a3a5c';X.fillRect(px+10,py2+4,pw-20,8);
+    X.fillStyle=t.color;
+    X.fillRect(px+10,py2+4,(pw-20)*t.rel,8);
+  });
+  // Click target hint
+  X.fillStyle='#4a9eff33';X.font='9px monospace';X.textAlign='center';
+  X.fillText('[Click tool to select/deselect]',cx,H-15);
+}
+
+// Mode 3: Results Dashboard
+function drawResults(){
+  const colW=Math.min(180,W/5-20);
+  const startX=W/2-(results.length*colW)/2+colW/2;
+  results.forEach((r,i)=>{
+    const x=startX+i*colW;
+    const y=H/2-60;
+    // Card
+    X.fillStyle='#0e1525';X.strokeStyle=r.success?'#2ecc7c44':'#e74c3c44';X.lineWidth=1;
+    X.fillRect(x,y,colW-20,160);X.strokeRect(x,y,colW-20,160);
+    // Status dot
+    X.fillStyle=r.success?'#2ecc71':'#e74c3c';
+    X.beginPath();X.arc(x+8,y+12,4,0,Math.PI*2);X.fill();
+    // Task
+    X.fillStyle='#8892a4';X.font='9px monospace';X.textAlign='left';
+    const short=r.task.length>22?r.task.slice(0,22)+'…':r.task;
+    X.fillText(short,x+16,y+14);
+    // Confidence bar
+    X.fillStyle='#1a2238';X.fillRect(x+10,y+35,colW-40,6);
+    X.fillStyle=r.confidence>85?'#2ecc71':r.confidence>70?'#e67e22':'#e74c3c';
+    X.fillRect(x+10,y+35,(colW-40)*(r.confidence/100),6);
+    X.fillStyle='#6a8abc';X.font='8px monospace';
+    X.fillText(`Conf: ${r.confidence}%`,x+10,y+52);
+    // Cost
+    X.fillStyle='#6a8abc';X.fillText(`Cost: $${r.cost}`,x+10,y+68);
+    // Latency
+    X.fillStyle='#6a8abc';X.fillText(`Latency: ${r.latency}ms`,x+10,y+84);
+    // Tool used
+    X.fillStyle=TOOLS.find(t=>t.name===r.tool)?.color||'#6a8abc';
+    X.font='8px monospace';
+    X.fillText(`Tool: ${r.tool}`,x+10,y+100);
+    // Timestamp
+    X.fillStyle='#2a3a5c';X.font='8px monospace';
+    X.fillText(`${new Date(r.time).toLocaleTimeString()}`,x+10,y+120);
+    // Sparkle particles for success
+    if(r.success&&Math.sin(time*0.1+i)>0.5){
+      X.fillStyle='#2ecc7144';
+      X.beginPath();X.arc(x+colW/2+Math.sin(time*0.05+i*2)*20,y+Math.cos(time*0.07+i)*10,2,0,Math.PI*2);X.fill();
+    }
+  });
+  // Summary stats
+  const successRate=(results.filter(r=>r.success).length/results.length*100).toFixed(0);
+  const avgCost=(results.reduce((s,r)=>s+r.cost,0)/results.length).toFixed(2);
+  const avgLat=(results.reduce((s,r)=>s+r.latency,0)/results.length).toFixed(0);
+  X.fillStyle='#4a9eff';X.font='bold 11px monospace';X.textAlign='center';
+  X.fillText(`SUMMARY: ${successRate}% Success | $${avgCost} avg cost | ${avgLat}ms avg latency`,W/2,H-30);
+  // Ambient particles
+  for(let i=0;i<5;i++){
+    const px=rng()*W,py=rng()*H;
+    X.fillStyle='#4a9eff22';
+    X.beginPath();X.arc(px,py,1,0,Math.PI*2);X.fill();
+  }
+}
+
+// HUD
+function renderHUD(){
+  const el=document.getElementById('hud');
+  const alive=taskParticles.filter(p=>p.alive).length;
+  let html='<h3>◈ HUD</h3>';
+  html+=`<div class="hud-row"><span>Mode:</span><span class="hud-val">${['AGENT BRAIN','PIPELINE','RADAR','RESULTS'][mode]}</span></div>`;
+  html+=`<div class="hud-row"><span>Particles:</span><span class="hud-val">${alive}</span></div>`;
+  html+=`<div class="hud-row"><span>Tasks Done:</span><span class="hud-val">${results.length}</span></div>`;
+  html+=`<div class="hud-row"><span>FPS:</span><span class="hud-val">${fps|0}</span></div>`;
+  el.innerHTML=html;
+}
+
+// Input handling
+document.querySelectorAll('.tab').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    mode=parseInt(btn.dataset.mode);
+    addLog(`Mode switched: ${['AGENT BRAIN','EXEC PIPELINE','TOOL RADAR','RESULTS'][mode]}`);
+  });
+});
+
+// Swipe support
+let touchStartX=0;
+document.addEventListener('touchstart',e=>{touchStartX=e.touches[0].clientX},{passive:true});
+document.addEventListener('touchend',e=>{
+  const dx=e.changedTouches[0].clientX-touchStartX;
+  if(Math.abs(dx)>50){
+    const tabs=document.querySelectorAll('.tab');
+    if(dx>0&&mode>0){mode--;tabs[mode].click()}
+    else if(dx<0&&mode<3){mode++;tabs[mode].click()}
+  }
+},{passive:true});
+
+// Send task
+document.getElementById('send-btn').addEventListener('click',sendTask);
+document.getElementById('prompt-input').addEventListener('keydown',e=>{if(e.key==='Enter')sendTask()});
+function sendTask(){
+  const input=document.getElementById('prompt-input');
+  const task=input.value.trim();
+  if(!task)return;
+  input.value='';
+  taskQueue.push(task);
+  addLog(`NEW TASK: "${task}"`,'ok');
+  // Spawn particle to random tool
+  const tool=rngPick(TOOLS);
+  spawnTaskParticle(tool);
+  // Simulate task completion
+  setTimeout(()=>{
+    const success=Math.random()>0.1;
+    const r={task,tool:tool.name,confidence:rngInt(60,98),cost:+(rng()*5+0.5).toFixed(2),latency:rngInt(50,2000),success,time:Date.now()};
+    results.unshift(r);
+    addLog(`✓ ${task} — ${r.confidence}% conf — $${r.cost}`,success?'ok':'warn');
+    spawnResultParticle(rngInt(0,4));
+    if(taskQueue.length)taskQueue.shift();
+  },1500);
+}
+
+// Click radar nodes
+C.addEventListener('click',e=>{
+  if(mode===2){
+    TOOLS.forEach((t,i)=>{
+      const dx=e.clientX-t.xPos,dy=e.clientY-t.yPos;
+      if(Math.sqrt(dx*dx+dy*dy)<30){selectedTool=selectedTool===i?-1:i;addLog(`${t.name} ${selectedTool===i?'selected':'deselected'}`)}
+    });
+  }
+});
+
+// FPS counter
+let fps=0,lastFrame=performance.now();let frameCount=0;
+function updateFPS(){
+  frameCount++;
+  const now=performance.now();
+  if(now-lastFrame>=1000){fps=frameCount;frameCount=0;lastFrame=now}
+}
+
+// Main loop
+function loop(ts){
+  time++;
+  updateFPS();
+  // Clear
+  X.fillStyle='#0a0e17';X.fillRect(0,0,W,H);
+  drawGrid();
+  switch(mode){
+    case 0:drawBrain();break;
+    case 1:drawPipeline();break;
+    case 2:drawRadar();break;
+    case 3:drawResults();break;
+  }
+  renderHUD();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+addLog('ChatGPT Agent Command Center initialized','ok');
+addLog('4 modes ready: Brain, Pipeline, Radar, Results','ok');
+</script>
+</body>
+</html>
